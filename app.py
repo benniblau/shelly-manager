@@ -1,13 +1,151 @@
 import asyncio
 import aiohttp
+from aiohttp import web
+import hashlib
 import json
 import ipaddress
 import netifaces
+import os
+import re
+import shutil
 import socket
 import sys
 import argparse
+import tempfile
+import zipfile
 from typing import List, Dict, Optional, Tuple
 import time
+
+
+class FirmwareRepository:
+    """Download Gen2+ firmware once and serve it to the devices over local HTTP.
+
+    Devices on the IoT network cannot reliably download firmware from Shelly's CDN
+    themselves: the transfer gets truncated somewhere on their internet path and the
+    OTA aborts with "DATA_LOSS: ZIP flush error : premature end of data". The same
+    file downloads intact on this host, and a device updates fine when pointed at a
+    local copy with Shelly.Update {"url": ...}.
+    """
+
+    MANIFEST_URL = "https://updates.shelly.cloud/update/{app}"
+    DOWNLOAD_ATTEMPTS = 3
+
+    def __init__(self, debug_print, serve_host: Optional[str] = None, serve_port: int = 0):
+        self.debug_print = debug_print
+        self.serve_host = serve_host
+        self.serve_port = serve_port
+        self.directory = tempfile.mkdtemp(prefix="shelly-fw-")
+        # (app, stage) -> {'version', 'path', 'filename', 'sha256'}, or None if the
+        # download failed, so a model is only ever attempted once per run.
+        self.firmware: Dict[Tuple[str, str], Optional[Dict]] = {}
+        self._runner: Optional[web.AppRunner] = None
+        self.port: Optional[int] = None
+
+    async def fetch(self, session: aiohttp.ClientSession, app: str, stage: str) -> Optional[Dict]:
+        """Download the latest `stage` firmware for `app`, verified, or None on failure."""
+        key = (app, stage)
+        if key not in self.firmware:
+            self.firmware[key] = await self._download(session, app, stage)
+        return self.firmware[key]
+
+    async def _download(self, session: aiohttp.ClientSession, app: str, stage: str) -> Optional[Dict]:
+        # Shelly's update servers use certificates from Allterco's private CA, which
+        # the system trust store does not know, so TLS validation is disabled.
+        try:
+            async with session.get(self.MANIFEST_URL.format(app=app), ssl=False,
+                                   timeout=aiohttp.ClientTimeout(total=30)) as response:
+                if response.status != 200:
+                    print(f"⚠️  No firmware manifest for {app} (HTTP {response.status})")
+                    return None
+                manifest = await response.json(content_type=None)
+        except Exception as e:
+            print(f"⚠️  Could not fetch firmware manifest for {app}: {type(e).__name__}: {e}")
+            return None
+
+        entry = manifest.get(stage) if isinstance(manifest, dict) else None
+        if not entry or not entry.get('url') or not entry.get('version'):
+            print(f"⚠️  Firmware manifest for {app} has no {stage} build")
+            return None
+
+        url, version = entry['url'], entry['version']
+        # The CDN names each file after its SHA-256, which lets us catch a truncated
+        # download - the exact failure the devices run into.
+        last_segment = url.rstrip('/').rsplit('/', 1)[-1].lower()
+        expected_sha256 = last_segment if re.fullmatch(r'[0-9a-f]{64}', last_segment) else None
+        filename = re.sub(r'[^A-Za-z0-9._-]', '_', f"{app}-{version}.zip")
+        path = os.path.join(self.directory, filename)
+
+        for attempt in range(1, self.DOWNLOAD_ATTEMPTS + 1):
+            try:
+                digest = hashlib.sha256()
+                size = 0
+                async with session.get(url, ssl=False,
+                                       timeout=aiohttp.ClientTimeout(total=300)) as response:
+                    if response.status != 200:
+                        raise ValueError(f"HTTP {response.status}")
+                    expected_size = response.content_length
+                    with open(path, 'wb') as f:
+                        async for chunk in response.content.iter_chunked(64 * 1024):
+                            f.write(chunk)
+                            digest.update(chunk)
+                            size += len(chunk)
+
+                if expected_size is not None and size != expected_size:
+                    raise ValueError(f"got {size} of {expected_size} bytes")
+                sha256 = digest.hexdigest()
+                if expected_sha256 and sha256 != expected_sha256:
+                    raise ValueError(f"SHA-256 mismatch ({sha256})")
+                if not zipfile.is_zipfile(path):
+                    raise ValueError("not a valid zip file")
+
+                print(f"📦 Downloaded {app} {version} ({size / 1024 / 1024:.1f} MB)")
+                return {'version': version, 'path': path, 'filename': filename, 'sha256': sha256}
+            except Exception as e:
+                print(f"⚠️  Firmware download for {app} failed "
+                      f"(attempt {attempt}/{self.DOWNLOAD_ATTEMPTS}): {type(e).__name__}: {e}")
+
+        if os.path.exists(path):
+            os.remove(path)
+        return None
+
+    async def _handle(self, request: web.Request) -> web.StreamResponse:
+        filename = request.match_info['filename']
+        for firmware in self.firmware.values():
+            if firmware and firmware['filename'] == filename:
+                self.debug_print(f"Serving {filename} to {request.remote}")
+                return web.FileResponse(firmware['path'],
+                                        headers={'Content-Type': 'application/zip'})
+        raise web.HTTPNotFound()
+
+    async def start(self) -> None:
+        """Start the HTTP server that hands out the downloaded firmware files."""
+        app = web.Application()
+        app.router.add_get('/fw/{filename}', self._handle)
+        self._runner = web.AppRunner(app, access_log=None)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, self.serve_host or '0.0.0.0', self.serve_port)
+        await site.start()
+        self.port = self._runner.addresses[0][1]
+        print(f"🌐 Serving firmware on port {self.port}")
+
+    def url_for(self, device_ip: str, firmware: Dict) -> str:
+        """The URL a device should fetch `firmware` from."""
+        host = self.serve_host or self.local_ip_towards(device_ip)
+        return f"http://{host}:{self.port}/fw/{firmware['filename']}"
+
+    @staticmethod
+    def local_ip_towards(device_ip: str) -> str:
+        """The address of this host on the route to device_ip."""
+        # Connecting a UDP socket sends nothing; it only makes the OS pick the route.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((device_ip, 80))
+            return s.getsockname()[0]
+
+    async def close(self) -> None:
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+        shutil.rmtree(self.directory, ignore_errors=True)
 
 
 class ShellyDeviceManager:
@@ -27,12 +165,17 @@ class ShellyDeviceManager:
         # often to look. A Shelly OTA plus reboot takes well under two minutes.
         self.verify_timeout = 240
         self.verify_interval = 10
-        # Updating several devices at once measurably hurts: in a 16-device run with
-        # a batch size of 5, exactly one device per batch completed. Default to one
-        # at a time and let the caller trade reliability for speed.
+        # One device at a time by default. Concurrent updates looked unreliable, but
+        # that was measured while devices downloaded from Shelly's CDN themselves,
+        # whose transfers get truncated on their own; untested with local serving.
         self.update_batch_size = 1
         # A stalled OTA is often transient, so retry once after a reboot.
         self.update_attempts = 2
+        # Download firmware here and serve it to the devices, rather than letting
+        # each device fetch it from Shelly's CDN (see FirmwareRepository).
+        self.local_firmware = True
+        self.serve_host: Optional[str] = None
+        self.serve_port = 0
 
     def debug_print(self, message):
         """Print debug message if debug mode is enabled."""
@@ -436,7 +579,8 @@ class ShellyDeviceManager:
             return None
         return error.get('code'), str(error.get('message', 'Unknown error'))
 
-    async def install_update(self, session: aiohttp.ClientSession, device: Dict) -> Dict:
+    async def install_update(self, session: aiohttp.ClientSession, device: Dict,
+                             firmware_url: Optional[str] = None) -> Dict:
         """Ask a device to start installing a firmware update.
 
         Returns {'accepted': bool, 'reason': str}. Note that 'accepted' only means
@@ -444,6 +588,9 @@ class ShellyDeviceManager:
         A Shelly answers HTTP 200 with a null result the moment the OTA starts, and
         an OTA that later fails is never reported back over the API, so the caller
         must confirm the outcome with verify_update().
+
+        With firmware_url a Gen2+ device installs from that URL instead of fetching
+        the build it was offered by Shelly's servers.
         """
         device_ip = device['ip']
         device_name = device['name']
@@ -460,10 +607,14 @@ class ShellyDeviceManager:
                 # Use the channel the update was actually detected on, so that
                 # --include-beta does not request a beta build on a device that only
                 # has a stable one on offer.
-                stage = device.get('available_version_type') or ("beta" if self.include_beta else "stable")
-                payload = {"id": 1, "method": "Shelly.Update", "params": {"stage": stage}}
-
-                self.debug_print(f"Installing {stage} update for {device_name}")
+                if firmware_url:
+                    params = {"url": firmware_url}
+                    self.debug_print(f"Installing update for {device_name} from {firmware_url}")
+                else:
+                    stage = device.get('available_version_type') or ("beta" if self.include_beta else "stable")
+                    params = {"stage": stage}
+                    self.debug_print(f"Installing {stage} update for {device_name}")
+                payload = {"id": 1, "method": "Shelly.Update", "params": params}
 
                 async with session.post(url, json=payload,
                                       timeout=aiohttp.ClientTimeout(total=30)) as response:
@@ -583,24 +734,47 @@ class ShellyDeviceManager:
         connector = aiohttp.TCPConnector(limit=self.update_batch_size * 4)
         updated, stalled, rejected = [], [], []
 
+        repository = None
+        if self.local_firmware:
+            repository = FirmwareRepository(self.debug_print, self.serve_host, self.serve_port)
+
+        def local_firmware_for(device: Dict) -> Optional[Dict]:
+            """The downloaded firmware to serve this device, if there is a usable one."""
+            app = device.get('device_data', {}).get('app')
+            if repository is None or device.get('gen', 1) < 2 or not app:
+                return None
+            stage = device.get('available_version_type') or ("beta" if self.include_beta else "stable")
+            return repository.firmware.get((app, stage))
+
         async def update_one(index: int, device: Dict) -> None:
             device_name = device['name']
             current_version = device.get('ver', device.get('fw', 'Unknown'))
             target_version = device.get('available_version', 'Unknown')
 
+            firmware = local_firmware_for(device)
+            if firmware and firmware['version'] != target_version:
+                # The verification below waits for target_version, so serving a
+                # different build would be reported as a failure even if it worked.
+                print(f"⚠️  {device_name}: device was offered {target_version} but the "
+                      f"download is {firmware['version']} - letting it update directly")
+                firmware = None
+            firmware_url = repository.url_for(device['ip'], firmware) if firmware else None
+
             print(f"[{index}/{len(devices_with_updates)}] Updating {device_name} "
-                  f"({current_version} → {target_version})...")
+                  f"({current_version} → {target_version})"
+                  f"{' from local copy' if firmware_url else ''}...")
 
             observed = current_version
             for attempt in range(1, self.update_attempts + 1):
                 # A Shelly keeps the result of Shelly.CheckForUpdate in RAM and
                 # forgets it when it reboots, after which Shelly.Update answers
                 # -114 "No update info". Refresh before every attempt so a retry
-                # after a reboot has something to install.
-                if device.get('gen', 1) >= 2:
+                # after a reboot has something to install. Installing from a URL
+                # does not need that update info.
+                if device.get('gen', 1) >= 2 and not firmware_url:
                     await self.check_for_updates(session, device)
 
-                result = await self.install_update(session, device)
+                result = await self.install_update(session, device, firmware_url)
                 if not result['accepted']:
                     print(f"❌ {device_name}: update refused - {result['reason']}")
                     rejected.append((device_name, device, result['reason']))
@@ -625,14 +799,33 @@ class ShellyDeviceManager:
 
             stalled.append((device_name, device, observed))
 
-        async with aiohttp.ClientSession(connector=connector) as session:
-            # Update in batches: each device is verified before its slot in the batch
-            # is reused, so the summary reflects what really happened rather than
-            # what was merely requested.
-            for start in range(0, len(devices_with_updates), self.update_batch_size):
-                batch = devices_with_updates[start:start + self.update_batch_size]
-                await asyncio.gather(*(update_one(start + n + 1, device)
-                                       for n, device in enumerate(batch)))
+        try:
+            if repository is not None:
+                # Each model's firmware is downloaded once, however many devices need it.
+                async with aiohttp.ClientSession() as download_session:
+                    for device in devices_with_updates:
+                        app = device.get('device_data', {}).get('app')
+                        if device.get('gen', 1) >= 2 and app:
+                            stage = (device.get('available_version_type')
+                                     or ("beta" if self.include_beta else "stable"))
+                            await repository.fetch(download_session, app, stage)
+                if any(repository.firmware.values()):
+                    await repository.start()
+                else:
+                    print("⚠️  No firmware could be downloaded - devices will update directly")
+                print()
+
+            async with aiohttp.ClientSession(connector=connector) as session:
+                # Update in batches: each device is verified before its slot in the batch
+                # is reused, so the summary reflects what really happened rather than
+                # what was merely requested.
+                for start in range(0, len(devices_with_updates), self.update_batch_size):
+                    batch = devices_with_updates[start:start + self.update_batch_size]
+                    await asyncio.gather(*(update_one(start + n + 1, device)
+                                           for n, device in enumerate(batch)))
+        finally:
+            if repository is not None:
+                await repository.close()
 
         print(f"\n📊 Bulk update summary:")
         print(f"   ✅ {len(updated)} device(s) verified on the new firmware")
@@ -830,8 +1023,15 @@ async def main():
                             'firmware before calling the update failed (default: 240)')
     parser.add_argument('--batch-size', type=int, default=1,
                        help='How many devices to update simultaneously (default: 1). '
-                            'Raising this is faster but noticeably less reliable - '
-                            'concurrent OTA downloads tend to stall')
+                            'Raising this is faster but not well tested')
+    parser.add_argument('--no-local-firmware', action='store_true',
+                       help='Let devices download firmware from Shelly directly instead of '
+                            'downloading it here and serving it to them')
+    parser.add_argument('--serve-host', metavar='IP',
+                       help='Address to serve firmware on, as the devices reach this host '
+                            '(default: detected per device from the route to it)')
+    parser.add_argument('--serve-port', type=int, default=0,
+                       help='Port to serve firmware on (default: any free port)')
 
     args = parser.parse_args()
 
@@ -841,6 +1041,9 @@ async def main():
         manager.timeout = args.timeout
         manager.verify_timeout = args.verify_timeout
         manager.update_batch_size = max(1, args.batch_size)
+        manager.local_firmware = not args.no_local_firmware
+        manager.serve_host = args.serve_host
+        manager.serve_port = args.serve_port
 
         if args.debug:
             print("🐛 Debug mode enabled - showing detailed API responses")

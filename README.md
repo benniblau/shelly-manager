@@ -74,6 +74,12 @@ python app.py --auto-update --verify-timeout 300
 # Update several devices simultaneously (faster, but less reliable)
 python app.py --auto-update --batch-size 3
 
+# Serve firmware on a fixed address/port (e.g. to open a firewall rule for it)
+python app.py --auto-update --serve-host 10.10.1.178 --serve-port 8765
+
+# Let devices download firmware from Shelly themselves (the old behaviour)
+python app.py --auto-update --no-local-firmware
+
 # Combine options
 python app.py --debug --timeout 3 --auto-update --include-beta
 ```
@@ -108,10 +114,9 @@ default. Budget roughly a minute per device that needs updating; `--verify-timeo
 bounds how long a single device may take, and `--batch-size` trades reliability
 for speed.
 
-Updating devices concurrently is measurably worse: across a 16-device run with
-`--batch-size 5`, exactly one device per batch completed, and devices reported as
-failed there updated on the first try when run one at a time. Leave it at 1 unless
-you have a reason.
+Concurrent updates looked unreliable in earlier runs, but those were measured
+while devices downloaded firmware from Shelly's CDN themselves, which was the
+actual problem (see below). Leave `--batch-size` at 1 unless you have a reason.
 
 ### Scanning a routed subnet
 
@@ -244,7 +249,11 @@ the *params* object, so arguments such as `stage` are silently dropped.
 When you choose to install updates:
 
 1. **Safety Checks**: The app verifies update availability before proceeding
-2. **Batched Updates**: Devices are updated a few at a time to avoid network overload
+2. **Local Firmware**: For Gen2+ devices the app downloads the latest firmware for
+   each model once (from `updates.shelly.cloud`), checks it against the SHA-256 in
+   its CDN URL, serves it from a small built-in web server and tells each device to
+   install it from there (`Shelly.Update` with `url`). See *Local firmware serving*
+3. **Batched Updates**: Devices are updated one at a time by default
 3. **Reboot Management**: Devices automatically reboot during the update process
 4. **Verification**: After triggering an update the app polls the device until it
    actually reports the new firmware version. This is essential - a Shelly answers
@@ -256,6 +265,28 @@ When you choose to install updates:
 6. **Error Handling**: The summary distinguishes devices that were verified on the
    new firmware, devices that accepted the update but never installed it, and
    devices that refused the request
+
+### Local firmware serving
+
+Letting a device download its firmware from Shelly's CDN can fail on networks that
+truncate its downloads (observed on an IoT VLAN): the OTA stops partway with
+`DATA_LOSS: ZIP flush error : premature end of data`, keeps the old firmware and
+reports nothing over HTTP. The same file downloads intact on the host running this
+app, and a device pointed at a local copy updates fine, so that is what the app
+does by default.
+
+- The server runs only while updates are installing, serves only the downloaded
+  firmware files (`/fw/<model>-<version>.zip`) and is removed afterwards
+- The devices must be able to reach this host on the serve port. The address is
+  detected per device from the route to it; override it with `--serve-host` and
+  pin the port with `--serve-port` if a firewall sits in between. macOS may ask
+  once to allow incoming connections for Python
+- Shelly's update servers use certificates from Allterco's private CA, which is not
+  in the system trust store, so certificate validation is disabled for these
+  downloads. The SHA-256 check guards against corrupted or truncated files
+- If a model's firmware cannot be downloaded, or the build differs from the one
+  the device was offered, that device falls back to downloading directly
+- Gen1 devices always update directly
 
 **Important**: During updates, devices will:
 - Temporarily lose network connectivity
