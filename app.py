@@ -177,7 +177,7 @@ class ShellyDeviceManager:
         self.local_firmware = True
         self.serve_host: Optional[str] = None
         self.serve_port = 0
-        # Passwörter: Geräte-ID / IP / '*' -> Passwort (Benutzer ist immer "admin")
+        # Passwords: device ID / IP / '*' -> password (the user is always "admin")
         self.passwords: Dict[str, str] = {}
         self._warned_auth: set = set()
         if os.environ.get("SHELLY_PASSWORD"):
