@@ -11,12 +11,13 @@ A Python application that automatically discovers Shelly smart home devices on y
 - ⚡ **Fast Scanning**: Uses asynchronous I/O for efficient network scanning
 - 🔧 **Cross-Generation Support**: Works with both Gen1 and Gen2+ Shelly devices
 - 🤖 **Automation Support**: Can run in auto-update mode for unattended operation
+- 🔑 **Password Support**: Supports password protected devices
 
 ## Supported Devices
 
 This application works with all Shelly devices that expose the standard Shelly HTTP API, including:
 
-- Shelly 1/1PM/1L
+- Shelly 1/1PM/1L (passwords not supported)
 - Shelly 2.5/Plus 2PM
 - Shelly 4Pro
 - Shelly Plug/Plug S/Plus Plug US/IT
@@ -67,6 +68,9 @@ python app.py --include-beta
 
 # Scan a specific network range (repeatable)
 python app.py -n 10.10.2.0/24
+
+# Scan a specific network range and use the password file
+python app.py -n 10.10.2.0/24 --password-file shelly-passwords
 
 # Wait longer for a device to come back on the new firmware
 python app.py --auto-update --verify-timeout 300
@@ -127,6 +131,23 @@ name the range explicitly:
 
 ```bash
 python app.py -n 10.10.2.0/24 --auto-update
+```
+
+### Creating the password file
+
+Create a file e.g. shelly-passwords with chmod 600.
+It uses the following format:
+
+```
+shelly1minig4-aabbccddeeff:passwordA
+192.168.1.30:passwordB
+*:default-password
+```
+
+If the devices are password protected, you have to specity the password file
+
+```bash
+python app.py --password-file ~/.shelly-passwords
 ```
 
 ### Bulk Updates

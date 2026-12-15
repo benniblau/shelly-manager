@@ -7,6 +7,7 @@ import ipaddress
 import netifaces
 import os
 import re
+import secrets
 import shutil
 import socket
 import sys
@@ -176,6 +177,11 @@ class ShellyDeviceManager:
         self.local_firmware = True
         self.serve_host: Optional[str] = None
         self.serve_port = 0
+        # Passwords: device ID / IP / '*' -> password (the user is always "admin")
+        self.passwords: Dict[str, str] = {}
+        self._warned_auth: set = set()
+        if os.environ.get("SHELLY_PASSWORD"):
+            self.passwords['*'] = os.environ["SHELLY_PASSWORD"]
 
     def debug_print(self, message):
         """Print debug message if debug mode is enabled."""
@@ -370,6 +376,70 @@ class ShellyDeviceManager:
             print(f"Error getting status for {device['name']}: {e}")
         return None
     
+    def load_passwords(self, path: str) -> None:
+        """Read 'ID-or-IP:password' lines; '*' is the default for all other devices."""
+        if os.stat(path).st_mode & 0o077:
+            print(f"⚠️  {path} is readable by other users - run: chmod 600 {path}")
+        with open(path, encoding='utf-8') as f:
+            for number, line in enumerate(f, 1):
+                line = line.rstrip('\r\n')
+                if not line.strip() or line.lstrip().startswith('#'):
+                    continue
+                key, sep, password = line.partition(':')
+                if not sep or not key.strip() or not password:
+                    print(f"⚠️  {path}:{number}: ignored (expected 'ID-or-IP:password')")
+                    continue
+                self.passwords[key.strip().lower()] = password
+        print(f"🔑 Loaded {len(self.passwords)} password entr{'y' if len(self.passwords) == 1 else 'ies'}")
+
+    def password_for(self, ip: str, realm: str) -> Optional[str]:
+        for key in (realm, ip, '*'):
+            password = self.passwords.get(str(key).lower())
+            if password:
+                return password
+        return None
+
+    async def rpc_post(self, session: aiohttp.ClientSession, ip: str, method: str,
+                       params: Optional[Dict] = None, timeout: Optional[float] = None):
+        """POST a JSON-RPC envelope to /rpc; on 401 retry with Digest SHA-256 auth."""
+        url = f"http://{ip}/rpc"
+        body = {"id": 1, "method": method}
+        if params:
+            body["params"] = params
+        client_timeout = aiohttp.ClientTimeout(total=timeout or self.timeout)
+
+        response = await session.post(url, json=body, timeout=client_timeout)
+        if response.status != 401:
+            return response
+
+        challenge = dict(re.findall(r'(\w+)="?([^",]+)"?',
+                                    response.headers.get("WWW-Authenticate", "")))
+        realm, nonce = challenge.get("realm", ""), challenge.get("nonce", "")
+        password = self.password_for(ip, realm)
+        if not password:
+            if ip not in self._warned_auth:
+                self._warned_auth.add(ip)
+                print(f"⚠️  {ip}: password required but none configured "
+                      f"(device ID: {realm or 'unknown'})")
+            return response
+
+        response.release()
+        nc, cnonce = "00000001", secrets.token_hex(8)
+        sha = lambda x: hashlib.sha256(x.encode()).hexdigest()
+        ha1 = sha(f"admin:{realm}:{password}")
+        ha2 = sha("POST:/rpc")
+        digest = sha(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}")
+        header = (f'Digest username="admin", realm="{realm}", nonce="{nonce}", '
+                  f'uri="/rpc", algorithm=SHA-256, qop=auth, nc={nc}, '
+                  f'cnonce="{cnonce}", response="{digest}"')
+
+        response = await session.post(url, json=body, headers={"Authorization": header},
+                                      timeout=client_timeout)
+        if response.status == 401 and ip not in self._warned_auth:
+            self._warned_auth.add(ip)
+            print(f"⚠️  {ip}: password for {realm} rejected (HTTP 401)")
+        return response
+
     async def check_for_updates(self, session: aiohttp.ClientSession, device: Dict) -> Optional[Dict]:
         """Check for firmware updates for a device."""
         device_ip = device['ip']
@@ -380,8 +450,7 @@ class ShellyDeviceManager:
         if generation >= 2:
             try:
                 url = f"http://{device_ip}/rpc"
-                async with session.post(url, json={"id": 1, "method": "Shelly.CheckForUpdate"},
-                                      timeout=aiohttp.ClientTimeout(total=self.timeout)) as response:
+                async with await self.rpc_post(session, device_ip, "Shelly.CheckForUpdate") as response:
                     if response.status == 200:
                         data = await response.json(content_type=None)
                         self.debug_print(f"Gen2+ update response for {device_name}: {data}")
@@ -616,8 +685,8 @@ class ShellyDeviceManager:
                     self.debug_print(f"Installing {stage} update for {device_name}")
                 payload = {"id": 1, "method": "Shelly.Update", "params": params}
 
-                async with session.post(url, json=payload,
-                                      timeout=aiohttp.ClientTimeout(total=30)) as response:
+                async with await self.rpc_post(session, device_ip, "Shelly.Update",
+                                               params, timeout=30) as response:
                     try:
                         data = await response.json(content_type=None)
                     except Exception as json_error:
@@ -661,9 +730,8 @@ class ShellyDeviceManager:
         if device.get('gen', 1) < 2:
             return False
         try:
-            async with session.post(f"http://{device['ip']}/rpc",
-                                    json={"id": 1, "method": "Shelly.Reboot"},
-                                    timeout=aiohttp.ClientTimeout(total=15)) as response:
+            async with await self.rpc_post(session, device['ip'], "Shelly.Reboot",
+                                           timeout=15) as response:
                 await response.read()
         except Exception as e:
             self.debug_print(f"Reboot request failed for {device['name']}: {e}")
@@ -1033,6 +1101,11 @@ async def main():
     parser.add_argument('--serve-port', type=int, default=0,
                        help='Port to serve firmware on (default: any free port)')
 
+    parser.add_argument('--password-file', metavar='FILE',
+                       help='File with one "device-ID-or-IP:password" per line '
+                            '("*:password" = default). Device user is always "admin". '
+                            'Alternative default: environment variable SHELLY_PASSWORD')
+
     args = parser.parse_args()
 
     try:
@@ -1044,6 +1117,8 @@ async def main():
         manager.local_firmware = not args.no_local_firmware
         manager.serve_host = args.serve_host
         manager.serve_port = args.serve_port
+        if args.password_file:
+            manager.load_passwords(os.path.expanduser(args.password_file))
 
         if args.debug:
             print("🐛 Debug mode enabled - showing detailed API responses")
