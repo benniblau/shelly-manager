@@ -11,7 +11,7 @@ A Python application that automatically discovers Shelly smart home devices on y
 - ⚡ **Fast Scanning**: Uses asynchronous I/O for efficient network scanning
 - 🔧 **Cross-Generation Support**: Works with both Gen1 and Gen2+ Shelly devices
 - 🤖 **Automation Support**: Can run in auto-update mode for unattended operation
-- 🔑 **Password Support"**: Supports password protected devices
+- 🔑 **Password Support**: Supports password protected devices
 
 ## Supported Devices
 
@@ -138,9 +138,11 @@ python app.py -n 10.10.2.0/24 --auto-update
 Create a file e.g. shelly-passwords with chmod 600.
 It uses the following format:
 
+```
 shelly1minig4-aabbccddeeff:passwordA
 192.168.1.30:passwordB
 *:default-password
+```
 
 If the devices are password protected, you have to specity the password file
 
